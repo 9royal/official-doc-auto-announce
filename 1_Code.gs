@@ -568,8 +568,12 @@ function intakeOne_(c) {
   processCase_(caseId, { intake: true });
 }
 
-/** 掃出案件資料夾內的檔案，分出公文本體與附件 */
-function inspectFolder_(folderId) {
+/**
+ * 掃出案件資料夾內的檔案，分出公文本體與附件
+ * keepMainId：重新解析時傳上次的公文本體 ID，它還在資料夾裡就繼續當公文本體，
+ * 審核時把附件搬進來、改檔名，都不會讓公文本體換人。要指定別的檔當公文本體：檔名開頭改成「0-0」。
+ */
+function inspectFolder_(folderId, keepMainId) {
   const folder = DriveApp.getFolderById(folderId);
   const all = [];
   const it = folder.getFiles();
@@ -601,7 +605,8 @@ function inspectFolder_(folderId) {
   // 有編號（1-1、2-0…）的，號碼最小的就是公文本體
   const numbered = cand.filter(function (f) { return numberedName_(f.name); })
     .sort(function (a, b) { return cmpOrder_(attOrder_(a), attOrder_(b)); });
-  let main = numbered[0];
+  const forced = numbered.filter(function (f) { return numberedName_(f.name).seq === 0 && numberedName_(f.name).group === 0; })[0];
+  let main = forced || all.find(function (f) { return keepMainId && f.id === String(keepMainId); }) || numbered[0];
   if (!main) main = cand.find(function (f) {
     return DOC_HINTS.some(function (h) { return f.name.indexOf(h) >= 0; });
   });
@@ -887,7 +892,7 @@ function buildPrompt_(attachmentNames) {
     '     不要用 style、class、表格、圖片、<font>、<b>、<i>、<h1>、<h2>。',
     '   - 需要小標題用 <h3>，再下一層才用 <h4>，不可跳級（網站已用 <h2> 當公告標題）。',
     '   - 條列一律用 <ul> 或 <ol>，不要用「‧」「-」、全形空白或連續 <br> 排版。',
-    '   - 不要只靠顏色、粗體或位置傳達訊息（不可寫「紅字」「下方附件」「右側」），提到附件時直接寫出附件名稱。',
+    '   - 不要只靠顏色、粗體或位置傳達訊息（不可寫「紅字」「下方附件」「右側」）。',
     '   - 網址要做成 <a href> 連結，連結文字要看得出目的地（例如「研習報名系統」），不可寫「點此」「按這裡」。',
     '   - 日期時間寫完整，例如「2026年11月5日（星期四）下午2時」；縮寫第一次出現要寫全名。',
     '10. 歸檔資料夾：從清單挑一個最符合這份公文主題的學校資料夾（例如資訊安全選「06.資安」、',
@@ -905,14 +910,16 @@ function buildPrompt_(attachmentNames) {
     '     會通紀錄（開會通知、會議紀錄）；緊急通知；都不像才用「歸類無奈」。',
     '   - 寄信說明：25 字內，寫出具體事項，不要寫「有關…一案」。',
     '13. 寄信內文：寫給校內教職員，純文字（不要 HTML），3 到 8 行。第一句就說明這封信的目的，',
-    '    接著寫誰要做什麼、期限，最後列出附件名稱。不要只寫「詳見附件」，也不要公文腔；不要寫個人手機或身分證號。',
+    '    接著寫誰要做什麼、期限。不要公文腔；不要寫個人手機或身分證號。',
+    '15. 附件：公告內文和寄信內文都不要寫附件檔名、不要描述或重述附件內容，也不要寫「本公文沒有附件」；',
+    '    系統會自動附上附件並列出檔名。需要提到附件時只寫「詳參附件」。',
     '14. 原文本文：照抄公文正文裡主旨以外的欄位（說明、辦法、公告事項；其他正文欄位用「其他」），',
     '    一字不改：不要摘要、改寫、潤飾、補字或改標點，民國年也照原文。每個分項（一、二、（一）、1.）各放一個元素，',
     '    保留原本的編號；跨行的句子接成一行。不要放受文者、正副本、署名、檔號、保存年限、頁碼和頁首頁尾。',
     '',
     attachmentNames.length
-      ? '這份公文另有附件：' + attachmentNames.join('、') + '。公告內文可以提到附件，但不要編造附件內容。'
-      : '這份公文沒有附件。'
+      ? '這份公文另有 ' + attachmentNames.length + ' 個附件（系統會自動附上並列出檔名）。內文需要時只寫「詳參附件」。'
+      : '這份公文目前沒有附件。內文不要提到附件（也不要寫「沒有附件」，承辦人之後可能會補上）。'
   ].join('\n');
 }
 
@@ -944,7 +951,7 @@ function processCaseInner_(caseId, opts) {
   let c, info;
   try {
     c = getCase_(caseId);
-    info = inspectFolder_(c['資料夾ID']);
+    info = inspectFolder_(c['資料夾ID'], c['公文本體ID']);
   } catch (e) {
     updateCase_(caseId, { '狀態': CONFIG.STATUS.ERROR, '備註': e.message });
     try { notifyError_(caseId, e.message); } catch (e2) {}
@@ -1012,6 +1019,8 @@ function processCaseInner_(caseId, opts) {
   let mode = internalOnly ? '只有寄信'
     : CONFIG.PUBLISH_MODES.indexOf(parsed['建議發布方式']) >= 0 ? parsed['建議發布方式'] : '只有公告';
   const aiTitle = prefix + parsed['公告標題'];
+  parsed['公告內文'] = stripAttTalk_(parsed['公告內文'], true);
+  parsed['寄信內文'] = stripAttTalk_(parsed['寄信內文'], false);
   const aiBody = buildBody_(parsed);
   const origTitle = prefix + oneLine_(parsed['主旨']);
 
@@ -1397,6 +1406,25 @@ function buildBody_(p) {
   return parts.join('\n');
 }
 
+/**
+ * AI 內文裡的附件描述一律拿掉：「本公文沒有附件」「附件：xxx.pdf」「附件一為報名表…」這類句子。
+ * 附件檔名由系統列（信件最後的附件清單、校網的附件欄），內文提到附件只留「詳參附件」，
+ * 不會再出現「沒有附件」和下方附件清單互相矛盾。html=true 時處理公告內文（<p>/<li> 為單位）。
+ */
+const ATT_NONE_RE_ = /[，,]?[^。！，,\n<>]*(沒有|並無|無)附件[^。！，,\n<>]*/g;
+const ATT_LIST_RE_ = /^\s*附件\s*[一二三四五六七八九十0-9０-９]*\s*[：:為是]|^(?!.*https?:)\s*[・•\-]?\s*[^\n]*\.(pdf|docx?|xlsx?|pptx?|odt|ods|odp|zip|jpe?g|png)\s*$/i;
+function stripAttTalk_(text, html) {
+  let s = String(text || '').replace(ATT_NONE_RE_, '');
+  if (html) {
+    return s.replace(/<(p|li)>([\s\S]*?)<\/\1>/gi, function (all, tag, inner) {
+      const t = inner.replace(/<[^>]+>/g, '').trim();
+      return !t || /^[。！，,]$/.test(t) || ATT_LIST_RE_.test(t) ? '' : all;
+    }).replace(/<ul>\s*<\/ul>|<ol>\s*<\/ol>/gi, '');
+  }
+  return s.split('\n').filter(function (line) { line = line.trim(); return !/^[。！，,]$/.test(line) && !ATT_LIST_RE_.test(line); })
+    .join('\n').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+
 function escapeHtml_(s) {
   return String(s).replace(/[&<>"]/g, function (m) {
     return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[m];
@@ -1463,7 +1491,7 @@ function a11yIssues_(html) {
   });
   const plain = s.replace(/<[^>]+>/g, ' ');
   const sensory = plain.match(/(下方附件|如下方|詳下方|右側|左側|右方|左方|紅色字|紅字|藍色字|以紅色|標紅)/);
-  if (sensory) out.push('無障礙：內文用位置或顏色指示（「' + sensory[1] + '」），請改成直接寫出附件名稱或內容');
+  if (sensory) out.push('無障礙：內文用位置或顏色指示（「' + sensory[1] + '」），請改成「詳參附件」或直接寫出內容');
   if (plain.trim().length > 200 && !/<p>|<li>/.test(s)) out.push('無障礙：內文沒有分段，請用段落或條列');
   return out;
 }
@@ -3656,6 +3684,30 @@ function safeAtts_(c) {
 }
 
 /**
+ * 附件清單照 Drive 現況：檔名讀最新的；已丟到垃圾桶、刪掉、或被搬出案件資料夾的不算。
+ * 審核時改附件檔名、把放錯的附件搬走，發布和寄信就照新的走，不用重新解析。
+ * （新搬進來的檔案要按「重新解析」才會列進附件。）
+ */
+function liveAtts_(c) {
+  const folderId = String(c['資料夾ID'] || '');
+  const out = [];
+  safeAtts_(c).forEach(function (a) {
+    try {
+      const f = DriveApp.getFileById(a.id);
+      if (f.isTrashed()) return;
+      if (folderId) {
+        let inCase = false;
+        const ps = f.getParents();
+        while (ps.hasNext()) if (ps.next().getId() === folderId) { inCase = true; break; }
+        if (!inCase) return;
+      }
+      out.push(Object.assign({}, a, { name: f.getName(), size: f.getSize(), url: f.getUrl() }));
+    } catch (e) {}
+  });
+  return out;
+}
+
+/**
  * 實際要上傳校網的檔案：公文本體（UPLOAD_MAIN_DOC 開啟時，排第一）＋ 附件清單。
  * 公文本體用解析時記下的檔案 ID（核准後才放進資料夾的檔案不會被當成公文本體發出去）；
  * 舊案件沒有記 ID 才從資料夾即時找。檔名一律讀最新的。
@@ -3674,7 +3726,7 @@ function publishFiles_(c) {
       if (main) out.push(Object.assign({}, main, { isMain: true }));
     } catch (e) {}
   }
-  safeAtts_(c).forEach(function (a) {
+  liveAtts_(c).forEach(function (a) {
     if (!out.some(function (x) { return String(x.id) === String(a.id); })) out.push(a);
   });
   return out;
@@ -3815,7 +3867,7 @@ function bridgeDiag_(token) {
       status: c['狀態'],
       risk: c['風險等級'],
       created: c['建立時間'] ? Utilities.formatDate(new Date(c['建立時間']), 'Asia/Taipei', 'MM-dd HH:mm') : '',
-      attachments: safeAtts_(c).length,
+      attachments: liveAtts_(c).length,
       note: String(c['備註'] || '').slice(0, 300)
     };
   });
@@ -4036,9 +4088,7 @@ function publishCase_(caseId) {
   if (F.endDate) payload[F.endDate] = fmtDate_(c['公告迄日']);
 
   // 附件：UrlFetchApp 遇到 Blob 會自動改用 multipart/form-data
-  let atts = [];
-  try { atts = JSON.parse(c['附件清單'] || '[]'); } catch (e) {}
-  atts.forEach(function (a, i) {
+  liveAtts_(c).forEach(function (a, i) {
     const name = F.file.indexOf('[]') >= 0 ? F.file.replace('[]', '[' + i + ']') : F.file + (i || '');
     payload[name] = DriveApp.getFileById(a.id).getBlob();
   });
